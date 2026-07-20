@@ -1,7 +1,6 @@
 import { test, expect, Page } from '@playwright/test';
-import { CONFIG } from './testdata';
 import { loadCredentials, appendRunResult } from './excelhelper';
-import { buildCompanyTestData } from './datagenerator';
+import { CONFIG, buildCompanyTestData } from './datagenerator';
 import { savePassScreenshot, saveFailScreenshot, fillField, clickField } from './screenshothelper';
 
 /**
@@ -13,7 +12,7 @@ test('Create new company registration and capture generated Company Code', async
   test.setTimeout(CONFIG.TEST_TIMEOUT_MS);
 
   try {
-    const credentials = loadCredentials(CONFIG.EXCEL_PATH, CONFIG.SHEET_NAME);
+  const credentials = await loadCredentials(CONFIG.EXCEL_PATH, CONFIG.SHEET_NAME);
     const testData = buildCompanyTestData();
 
     await test.step('Log in', async () => {
@@ -51,7 +50,7 @@ test('Create new company registration and capture generated Company Code', async
         await saveFailScreenshot(page, 'company_code_not_found');
         throw new Error('Company Code was not found after search — cannot write result to Excel.');
       }
-      appendRunResult(CONFIG.EXCEL_PATH, CONFIG.SHEET_NAME, testData.companyName, companyCode);
+  await appendRunResult(CONFIG.EXCEL_PATH, CONFIG.SHEET_NAME, testData.companyName, companyCode);
     });
 
     await savePassScreenshot(page, 'test_completed_success');

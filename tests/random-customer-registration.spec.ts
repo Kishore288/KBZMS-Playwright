@@ -1,7 +1,7 @@
 import { test, expect, Page } from '@playwright/test';
 import * as XLSX from 'xlsx';
 import { saveFailScreenshot, savePassScreenshot, fillField, clickField } from './screenshothelper';
-import { appendCustomerRunResult } from './excelhelpercust';
+import { appendCustomerRunResult } from './excelhelper';
 
 // ═════════════════════════════════════════════════════════════
 // Configuration
@@ -60,23 +60,23 @@ function loadCredentials(excelPath: string, sheetName: string): Credentials {
 /**
  * Builds a fresh set of unique, randomized customer data for each test run:
  * - Full Name: random first name + 4-digit unique suffix
- * - Identification No.: 2 random letters + 7-digit number
+ * - Identification No.: "Y" + current year + 4 random digits (e.g. Y20269001)
  * - Date of Birth: random date, 18–60 years before today
  * - Mobile No.: 8 digits, always starting with 0
  * - Street: "Street" + random 3-digit number
  */
 function buildCustomerTestData(): CustomerTestData {
   const FIRST_NAMES = ['Kishore', 'Elakkiyan', 'Gayathri', 'Deepa', 'Deepan', 'Bharathwaj'];
-  const LETTERS = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ';
   const MIN_AGE = 18;
   const MAX_AGE = 60;
 
   const suffix = Date.now().toString().slice(-4);
   const fullName = `${FIRST_NAMES[Math.floor(Math.random() * FIRST_NAMES.length)]}${suffix}`;
 
-  const randLetter = () => LETTERS[Math.floor(Math.random() * LETTERS.length)];
-  const idNumberPart = Math.floor(Math.random() * 9_000_000) + 1_000_000; // 7-digit number
-  const identificationNo = `${randLetter()}${randLetter()}${idNumberPart}`;
+  // Format: Y<current year><4 random digits> e.g. Y20269001
+  const currentYear = new Date().getFullYear();
+  const randomDigits = String(Math.floor(Math.random() * 10000)).padStart(4, '0');
+  const identificationNo = `Y${currentYear}${randomDigits}`;
 
   const randomAgeYears = Math.floor(Math.random() * (MAX_AGE - MIN_AGE + 1)) + MIN_AGE;
   const dobDate = new Date();
@@ -129,7 +129,7 @@ async function selectAutocompleteDropdown(page: Page, comboLabel: string, search
     .locator('mat-option, [role="option"]')
     .first()
     .waitFor({ state: 'visible', timeout: 5000 })
-    .catch(() => {});
+    .catch(() => { });
 
   const options = page.locator('mat-option, [role="option"]');
   const count = await options.count();
@@ -197,44 +197,93 @@ async function selectTitle(page: Page): Promise<void> {
  * since the option list can re-render mid-click and detach the element.
  */
 async function selectIdentificationCode(page: Page): Promise<void> {
-  const combo = page.getByRole('combobox', { name: 'Identification Code' });
-  await clickField(page, combo, 'Identification Code dropdown');
-  await combo.fill('Passport');
+  const combo = page.getByRole("combobox", {
+    name: /Identification Code/i
+  });
 
-  let count = 0;
-  for (let attempt = 0; attempt < 10; attempt++) {
-    count = await page.locator('mat-option, [role="option"]').count();
-    if (count > 0) break;
-    await page.waitForTimeout(500);
+  await combo.click();
+  await combo.fill("");
+
+  // Type like a real user
+  await combo.pressSequentially("Passport", { delay: 80 });
+
+  // Wait until Angular closes the autocomplete
+  await expect(combo).toHaveAttribute("aria-expanded", "false", {
+    timeout: 10000
+  });
+
+  // Verify Passport is selected
+  await expect(combo).toHaveValue(/Passport/i);
+}
+
+/**
+ * Fills the Identification No. field reliably.
+ *
+ * Root cause of the flakiness: right after "Passport" is selected in the
+ * Identification Code dropdown, Angular has a valueChanges subscription
+ * that resets/clears the Identification No. field a moment later (the
+ * expected format differs per ID code). If we start typing immediately,
+ * that async reset fires mid-typing and wipes out the first few
+ * characters (observed: "Y20265060" -> "265060", losing the leading
+ * "Y20"). It's a race with Angular's own logic, not a Playwright typing
+ * speed problem.
+ *
+ * Fix: (1) give the form a moment to settle after the code selection
+ * before touching this field, and (2) type, blur, and verify the value —
+ * retrying the whole fill a few times if Angular still clobbers it.
+ */
+async function fillIdentificationNumber(page: Page, value: string): Promise<void> {
+  const identificationNo = page.locator('input[data-cy="idenNo"]');
+  await expect(identificationNo).toBeVisible({ timeout: 10000 });
+
+  // Let Angular finish whatever it's doing after the Identification Code
+  // selection (including any auto-clear of this field) before we type.
+  await page.waitForTimeout(1000);
+
+  const maxAttempts = 3;
+
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    await clickField(page, identificationNo, `Identification No. input (attempt ${attempt})`);
+
+    // Clear any existing value first
+    await identificationNo.press('Control+A');
+    await identificationNo.press('Delete');
+    await page.waitForTimeout(200);
+
+    // Type like a real user instead of .fill(), so Angular's (input) /
+    // (ngModelChange) bindings actually fire per character
+    await identificationNo.pressSequentially(value, { delay: 100 });
+
+    // Blur to force Angular to commit the value / run validation
+    await identificationNo.blur();
+
+    try {
+      // Don't move on until the value has actually stuck in the DOM
+      await expect(identificationNo).toHaveValue(value, { timeout: 3000 });
+      console.log(`Identification No. confirmed on attempt ${attempt}:`, await identificationNo.inputValue());
+      break;
+    } catch {
+      const actual = await identificationNo.inputValue();
+      console.log(`Attempt ${attempt} failed — expected "${value}" but field has "${actual}". Retrying...`);
+
+      if (attempt === maxAttempts) {
+        await saveFailScreenshot(page, 'identification_no_value_mismatch', identificationNo);
+        throw new Error(
+          `Identification No. field kept losing characters after ${maxAttempts} attempts. Expected "${value}" but got "${actual}"`
+        );
+      }
+    }
   }
 
-  if (count === 0) {
-    await combo.click();
-    await page.waitForTimeout(1000);
-    count = await page.locator('mat-option, [role="option"]').count();
-  }
+  // Give Angular's async validator (e.g. duplicate ID check) time to
+  // settle instead of racing straight into the Gender dropdown
+  await page.waitForTimeout(800);
 
-  const optionTexts: string[] = [];
-  for (let i = 0; i < count; i++) {
-    optionTexts.push((await page.locator('mat-option, [role="option"]').nth(i).textContent())?.trim() ?? '');
-  }
-  console.log('[Identification Code] visible options:', JSON.stringify(optionTexts));
-
-  if (!optionTexts.some((t) => t.toLowerCase() === 'passport')) {
-    await saveFailScreenshot(page, 'IdentificationCode_option_not_found', combo);
-    throw new Error(`No option found for Identification Code matching "Passport". Visible options: ${JSON.stringify(optionTexts)}`);
-  }
-
-  await page.waitForTimeout(300);
-  await page.keyboard.press('ArrowDown');
-  await page.waitForTimeout(200);
-  await page.keyboard.press('Enter');
-  await page.waitForTimeout(500);
-
-  const panelStillOpen = await page.locator('mat-option, [role="option"]').count();
-  if (panelStillOpen > 0) {
-    await saveFailScreenshot(page, 'IdentificationCode_not_committed', combo);
-    throw new Error('Identification Code panel did not close after Enter — value may not have committed.');
+  const idenError = page.locator('mat-error').filter({ hasText: /identification/i });
+  if (await idenError.count()) {
+    const errorText = (await idenError.first().textContent())?.trim();
+    await saveFailScreenshot(page, 'identification_no_validation_error', identificationNo);
+    throw new Error(`Identification No. validation error: ${errorText}`);
   }
 }
 
@@ -242,27 +291,34 @@ async function selectIdentificationCode(page: Page): Promise<void> {
  * Selects "Male" from the plain mat-select Gender dropdown.
  */
 async function selectGender(page: Page): Promise<void> {
-  const trigger = page.locator('mat-form-field:has-text("Gender") mat-select').first();
-  await clickField(page, trigger, 'Gender dropdown');
-  await page.locator('mat-option').first().waitFor({ state: 'visible', timeout: 5000 });
+  // Open Gender dropdown
+  const gender = page.locator("mat-form-field")
+    .filter({ hasText: "Gender" })
+    .locator("mat-select");
 
-  const options = page.locator('mat-option');
+  await gender.click();
+
+  // Wait for dropdown options
+  await page.waitForSelector("mat-option", {
+    state: "visible",
+    timeout: 10000
+  });
+
+  const options = page.locator("mat-option");
   const count = await options.count();
 
-  const optionTexts: string[] = [];
+  console.log("Gender option count:", count);
+
   for (let i = 0; i < count; i++) {
-    optionTexts.push((await options.nth(i).textContent())?.trim() ?? '');
-  }
-  console.log('[Gender] visible options:', JSON.stringify(optionTexts));
-
-  const matchIndex = optionTexts.findIndex((t) => t.toLowerCase() === 'male');
-  if (matchIndex === -1) {
-    await saveFailScreenshot(page, 'Gender_option_not_found', trigger);
-    throw new Error(`No option found for Gender matching "Male". Visible options: ${JSON.stringify(optionTexts)}`);
+    console.log("Option:", await options.nth(i).innerText());
   }
 
-  await options.nth(matchIndex).scrollIntoViewIfNeeded();
-  await options.nth(matchIndex).click({ force: true, timeout: 5000 });
+  // Click Male
+  await options
+    .filter({ hasText: "Male" })
+    .first()
+    .click({ force: true });
+
   await page.waitForTimeout(500);
 }
 
@@ -383,13 +439,13 @@ test('Customer registration — full flow with Excel-driven data', async ({ page
     throw error;
   }
 
+  // ── Identification Code + No. ──
   await selectIdentificationCode(page);
+  console.log("Identification Code:", await page.getByRole("combobox", {
+    name: /Identification Code/i
+  }).inputValue());
 
-  const identificationNo = page.locator('input[data-cy="idenNo"]');
-  await identificationNo.waitFor({ state: 'visible' });
-  await identificationNo.click();
-  await identificationNo.fill(testData.identificationNo);
-  await expect(identificationNo).toHaveValue(testData.identificationNo);
+  await fillIdentificationNumber(page, testData.identificationNo);
 
   await selectGender(page);
   await selectDateOfBirth(page, testData.dobDay, testData.dobMonth, testData.dobYear);
@@ -478,5 +534,5 @@ test('Customer registration — full flow with Excel-driven data', async ({ page
   await savePassScreenshot(page, 'customer_search_verified');
 
   // ── Persist result to Excel ──
-  appendCustomerRunResult(EXCEL_PATH, SHEET_NAME, referenceNo, customerName, identificationNumber);
+ await appendCustomerRunResult(EXCEL_PATH, SHEET_NAME, referenceNo, customerName, identificationNumber);
 });

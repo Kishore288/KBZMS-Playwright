@@ -1,8 +1,9 @@
-import { Page, Locator } from '@playwright/test';
+import * as fs from 'fs';
 import * as path from 'path';
+import { Page, Locator } from '@playwright/test';
 
 // ─────────────────────────────────────────────────────────────
-// Screenshot folder configuration
+// Screenshot folder configuration (shared by every helper below)
 // ─────────────────────────────────────────────────────────────
 
 export const PASS_SCREENSHOT_DIR =
@@ -18,8 +19,17 @@ function sanitize(label: string): string {
   return label.replace(/[\\/:*?"<>|]/g, '_').replace(/\s+/g, '_');
 }
 
+/** Creates the target directory if it doesn't already exist. */
+function ensureDirExists(dir: string): void {
+  if (!fs.existsSync(dir)) {
+    fs.mkdirSync(dir, { recursive: true });
+  }
+}
+
 /** Saves a screenshot into the Pass Screenshot folder. */
 export async function savePassScreenshot(page: Page, label: string): Promise<void> {
+  ensureDirExists(PASS_SCREENSHOT_DIR);
+
   const fileName = `${sanitize(label)}_${timestamp()}.png`;
   const filePath = path.join(PASS_SCREENSHOT_DIR, fileName);
   try {
@@ -41,6 +51,8 @@ export async function saveFailScreenshot(
   label: string,
   locator?: Locator
 ): Promise<void> {
+  ensureDirExists(FAIL_SCREENSHOT_DIR);
+
   const fileName = `${sanitize(label)}_${timestamp()}.png`;
   const filePath = path.join(FAIL_SCREENSHOT_DIR, fileName);
 
@@ -99,4 +111,26 @@ export async function clickField(
     await saveFailScreenshot(page, `click_${fieldLabel}`, locator);
     throw new Error(`Failed to click "${fieldLabel}": ${(err as Error).message}`);
   }
+}
+
+/**
+ * Saves a screenshot to the Pass or Failed screenshot folder depending on
+ * the outcome of a renewal test, named with the policy number and a
+ * timestamp. Reuses the same PASS_SCREENSHOT_DIR / FAIL_SCREENSHOT_DIR as
+ * the general-purpose helpers above (originally separate constants with
+ * identical values).
+ */
+export async function saveRenewalScreenshot(
+  page: Page,
+  policyNo: string,
+  status: 'Pass' | 'Fail'
+): Promise<void> {
+  const dir = status === 'Pass' ? PASS_SCREENSHOT_DIR : FAIL_SCREENSHOT_DIR;
+  ensureDirExists(dir);
+
+  const fileName = `Renewal_${sanitize(policyNo)}_${status}_${timestamp()}.png`;
+  const filePath = path.join(dir, fileName);
+
+  await page.screenshot({ path: filePath, fullPage: true });
+  console.log(`Screenshot saved: ${filePath}`);
 }
